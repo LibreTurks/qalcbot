@@ -203,12 +203,123 @@ bool is_chat_idiom(const std::string &s) {
     return op == "/" && ((a == "7" && b == "24") || (a == "24" && b == "7"));
 }
 
+// A date ("29/10/2025", "29-10-25", "1.5.2026"), not a calculation.
+bool is_date(const std::string &s) {
+    static const std::regex re(R"(^\s*\d{1,2}([./-])\d{1,2}\1\d{2,4}\s*$)", std::regex::ECMAScript);
+    return std::regex_match(s, re);
+}
+
+// An operator with an operand on both sides ("1+1", "2 * -3"). A leading
+// sign ("+1"), a trailing one ("322-") or a percent sign ("%50", "50%")
+// does not count.
+bool has_binary_operator(const std::vector<uint32_t> &s) {
+    const size_t n = s.size();
+    for (size_t k = 0; k < n; ++k) {
+        if (!is_math_op_no_percent(s[k])) continue;
+        size_t p = k;
+        while (p > 0 && is_ws(s[p - 1])) --p;
+        if (p == 0 || is_math_op_no_percent(s[p - 1]) || s[p - 1] == '(') continue;
+        size_t q = k + 1;
+        while (q < n && is_ws(s[q])) ++q;
+        if (q == n) continue;
+        const uint32_t next = s[q];
+        if (next == '*' || next == '/' || next == '^' || next == MUL || next == DIV || next == ')') continue;
+        return true;
+    }
+    return false;
+}
+
+// Case-insensitive two-letter keyword at i, surrounded by whitespace.
+bool is_keyword_at(const std::vector<uint32_t> &s, size_t i, char a, char b) {
+    auto lower = [](uint32_t c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; };
+    return i > 0 && i + 2 < s.size() && is_ws(s[i - 1]) &&
+           lower(s[i]) == static_cast<uint32_t>(a) && lower(s[i + 1]) == static_cast<uint32_t>(b) &&
+           is_ws(s[i + 2]);
+}
+
+// "<quantity> to <unit>": the quantity starts with a number and the target
+// is a single token, e.g. "100 km/h to m/s", "30 °C to °F",
+// "2 hours + 30 min to min". The last " to " (or, failing that, " in ") is
+// the separator, so "5 in to cm" converts inches. Anything after the
+// target ("1 usd to try pahali") makes it a sentence, not a conversion.
+// Returns the index of the separator keyword, or npos when s is not a
+// conversion.
+size_t conversion_separator(const std::vector<uint32_t> &s) {
+    constexpr size_t npos = static_cast<size_t>(-1);
+    const size_t n = s.size();
+    size_t sep = n;
+    for (size_t i = 0; i < n; ++i) if (is_keyword_at(s, i, 't', 'o')) sep = i;
+    if (sep == n) {
+        for (size_t i = 0; i < n; ++i) if (is_keyword_at(s, i, 'i', 'n')) sep = i;
+    }
+    if (sep == n) return npos;
+
+    size_t i = 0;
+    while (i < sep && is_ws(s[i])) ++i;
+    if (i < sep && (s[i] == '+' || s[i] == '-')) ++i;
+    if (i >= sep || !(is_digit_cp(s[i]) || s[i] == '(')) return npos;
+
+    size_t j = sep + 2;
+    while (j < n && is_ws(s[j])) ++j;
+    if (j == n) return npos;
+    while (j < n && !is_ws(s[j])) ++j;
+    while (j < n && is_ws(s[j])) ++j;
+    return j == n ? sep : npos;
+}
+
+bool is_explicit_conversion(const std::vector<uint32_t> &s) {
+    return conversion_separator(s) != static_cast<size_t>(-1);
+}
+
+// Chat spellings libqalculate does not know or reads differently:
+// lowercase data sizes ("mb" is millibarn, "gb" is gram*barn) and "tl"
+// for the Turkish lira.
+std::string normalize_unit_spellings(const std::string &s) {
+    static const std::regex re(R"((^|[^A-Za-z_])(kb|mb|gb|tb|pb|tl|TL)(?![A-Za-z0-9_]))",
+                               std::regex::ECMAScript);
+    static const std::pair<const char *, const char *> map[] = {
+        {"kb", "kB"}, {"mb", "MB"}, {"gb", "GB"}, {"tb", "TB"}, {"pb", "PB"},
+        {"tl", "TRY"}, {"TL", "TRY"},
+    };
+    std::string out;
+    auto last = s.cbegin();
+    for (auto it = std::sregex_iterator(s.begin(), s.end(), re); it != std::sregex_iterator(); ++it) {
+        const std::smatch &m = *it;
+        out.append(last, m[2].first);
+        for (const auto &[from, to] : map) {
+            if (m.str(2) == from) { out += to; break; }
+        }
+        last = m[2].second;
+    }
+    out.append(last, s.cend());
+    return out;
+}
+
 } // namespace
 
-std::string normalize_conversion(const std::string &cleaned) {
-    static const std::regex re(R"(^(\s*[-+]?[\d.,]+\s*[A-Za-z]+\s+)in(\s+[A-Za-z]+\s*)$)",
+std::string normalize_expression(const std::string &cleaned) {
+    const std::string s = normalize_unit_spellings(cleaned);
+    // "in" as a separator: only when there is no " to " already ("5 in to
+    // cm" converts inches), and only the last " in " before a single
+    // target token.
+    static const std::regex has_to(R"(\sto\s)", std::regex::icase | std::regex::ECMAScript);
+    static const std::regex re(R"(^(\s*[-+]?[\d(].*\S\s+)in(\s+\S+\s*)$)",
                                std::regex::icase | std::regex::ECMAScript);
-    return std::regex_replace(cleaned, re, "$1to$2");
+    if (std::regex_search(s, has_to)) return s;
+    return std::regex_replace(s, re, "$1to$2");
+}
+
+bool split_conversion(const std::string &expr, std::string &quantity, std::string &target) {
+    const std::vector<uint32_t> s = utf8_to_codepoints(expr);
+    const size_t sep = conversion_separator(s);
+    if (sep == static_cast<size_t>(-1)) return false;
+    quantity.clear();
+    target.clear();
+    for (size_t i = 0; i < sep; ++i) append_utf8(quantity, s[i]);
+    for (size_t i = sep + 2; i < s.size(); ++i) append_utf8(target, s[i]);
+    quantity = trim_copy(quantity);
+    target = trim_copy(target);
+    return true;
 }
 
 std::vector<std::string> extract_words(const std::string &expr) {
@@ -266,13 +377,20 @@ Verdict should_calculate(const std::string &cleaned) {
 
     // 1. Currency conversion ("1 usd to try") is always calculable.
     const bool currency = std::regex_match(cleaned, currency_re());
-    const bool conversion = currency || is_unit_conversion(cps);
+    const bool conversion = currency || is_unit_conversion(cps) || is_explicit_conversion(cps);
 
     // 2. An expression followed by a sentence ("1+1 that was easy") is not.
     if (expression_followed_by_message(cps)) return Verdict::Skip;
 
     // A clock time ("12:30") or a chat idiom ("50/50", "3-0", "7/24").
-    if (is_clock_time(cleaned) || is_chat_idiom(cleaned)) return Verdict::Skip;
+    if (is_clock_time(cleaned) || is_chat_idiom(cleaned) || is_date(cleaned)) return Verdict::Skip;
+
+    // Intent: reply only to an explicit conversion ("1 usd to try"), an
+    // arithmetic operation ("1+1") or a function call ("sqrt(2)"). A bare
+    // quantity ("180cm", "1l", "1 usd", "%50") is just chat.
+    if (!conversion && !has_binary_operator(cps) && !starts_with_function_call(cps)) {
+        return Verdict::Skip;
+    }
 
     // 3. Only math characters: a bare number is not worth replying to.
     // A leading sign alone ("+1", "-1") does not make it an expression.

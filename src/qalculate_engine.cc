@@ -98,6 +98,8 @@ std::string QalculateEngine::evaluate(const std::string &expr) {
     // silent unknown variables, and intervals print with significant digits.
     EvaluationOptions eo = default_user_evaluation_options;
     eo.parse_options.unknowns_enabled = false;
+    // "10 km to miles" should read "6.2137 mi", not "6 mi + 376 yd + 0.4 ft".
+    eo.mixed_units_conversion = MIXED_UNITS_CONVERSION_NONE;
     PrintOptions po = default_print_options;
     po.interval_display = INTERVAL_DISPLAY_SIGNIFICANT_DIGITS;
     CALCULATOR->beginTemporaryStopMessages();
@@ -171,6 +173,35 @@ bool QalculateEngine::all_words_known(const std::string &expr) {
         if (!prefixed) return false;
     }
     return true;
+}
+
+bool QalculateEngine::conversion_is_compatible(const std::string &expr) {
+    std::string quantity, target;
+    if (!qalcbot::split_conversion(expr, quantity, target)) return true;
+
+    std::lock_guard<std::mutex> lock(calc_mutex_);
+    if (!CALCULATOR) return false;
+
+    // quantity / target, reduced to base units, is a plain number exactly
+    // when the two sides are compatible: "10 km / mi" -> 6.21, but
+    // "31 cm / TRY" -> "17.25 m/EUR".
+    EvaluationOptions eo = default_user_evaluation_options;
+    eo.parse_options.unknowns_enabled = false;
+    eo.auto_post_conversion = POST_CONVERSION_BASE;
+    eo.mixed_units_conversion = MIXED_UNITS_CONVERSION_NONE;
+
+    // Synchronous calculate() under startControl(): the timed overload runs
+    // on libqalculate's calculation thread, which then keeps the process
+    // from exiting.
+    CALCULATOR->beginTemporaryStopMessages();
+    CALCULATOR->startControl(2000);
+    const MathStructure ratio = CALCULATOR->calculate("(" + quantity + ")/(" + target + ")", eo);
+    const bool aborted = CALCULATOR->aborted();
+    CALCULATOR->stopControl();
+    const int errors = CALCULATOR->endTemporaryStopMessages(nullptr, nullptr, MESSAGE_ERROR);
+    CALCULATOR->clearMessages();
+
+    return !aborted && errors == 0 && !ratio.containsType(STRUCT_UNIT, false, true, true);
 }
 
 void QalculateEngine::refresh_exchange_rates() {
