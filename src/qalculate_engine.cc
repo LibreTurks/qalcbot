@@ -24,11 +24,32 @@
 
 namespace {
 
-std::string trim(const std::string &s) {
-    size_t b = 0, e = s.size();
-    while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
-    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
-    return s.substr(b, e - b);
+// Match the qalc CLI defaults: undefined symbols are parse errors, not
+// silent unknown variables. Results are not split into mixed units:
+// "10 km to miles" reads "6.2137 mi", not "6 mi + 376 yd + 0.4 ft".
+EvaluationOptions base_evaluation_options() {
+    EvaluationOptions eo = default_user_evaluation_options;
+    eo.parse_options.unknowns_enabled = false;
+    eo.mixed_units_conversion = MIXED_UNITS_CONVERSION_NONE;
+    return eo;
+}
+
+// Runs f with libqalculate's messages blocked and returns whether it ran
+// without errors, mirroring the qalc CLI: blocked messages are discarded
+// when at least one error occurred (qalc's release threshold of
+// MESSAGE_ERROR), otherwise they are released and drained here. Warnings
+// and information are ignored.
+template <typename F>
+bool run_without_errors(F &&f) {
+    CALCULATOR->beginTemporaryStopMessages();
+    f();
+    bool ok = CALCULATOR->endTemporaryStopMessages(nullptr, nullptr, MESSAGE_ERROR) == 0;
+    while (CALCULATOR->message()) {
+        if (CALCULATOR->message()->type() == MESSAGE_ERROR) ok = false;
+        CALCULATOR->nextMessage();
+    }
+    CALCULATOR->clearMessages();
+    return ok;
 }
 
 // Drop embedded control characters (terminal color codes, zero-width
@@ -90,42 +111,27 @@ std::string QalculateEngine::evaluate(const std::string &expr) {
     if (!CALCULATOR) return {};
 
     // Collect parser errors instead of emitting the (garbage) result of a
-    // failed parse, mirroring the qalc CLI's message handling: blocked
-    // messages are discarded when at least one error occurred (as with
-    // qalc's release threshold of MESSAGE_ERROR), otherwise they are
-    // released and drained here.
-    // Match the qalc CLI defaults: undefined symbols are parse errors, not
-    // silent unknown variables, and intervals print with significant digits.
-    EvaluationOptions eo = default_user_evaluation_options;
-    eo.parse_options.unknowns_enabled = false;
-    // "10 km to miles" should read "6.2137 mi", not "6 mi + 376 yd + 0.4 ft".
-    eo.mixed_units_conversion = MIXED_UNITS_CONVERSION_NONE;
+    // failed parse. Intervals print with significant digits, as in qalc.
+    const EvaluationOptions eo = base_evaluation_options();
     PrintOptions po = default_print_options;
     po.interval_display = INTERVAL_DISPLAY_SIGNIFICANT_DIGITS;
-    CALCULATOR->beginTemporaryStopMessages();
-    // calculateAndPrint() stops the control it starts before returning
-    // ("if(msecs > 0) stopControl()" in Calculator-calculate.cc), which
-    // resets Calculator::aborted() -- so a timeout must be detected via
-    // the wall clock: the 2000 ms budget is shared by evaluation and
-    // printing, and reaching it means some phase was truncated.
-    const auto eval_start = std::chrono::steady_clock::now();
-    std::string res = CALCULATOR->calculateAndPrint(expr, 2000, eo, po);
-    const bool timed_out =
-        std::chrono::steady_clock::now() - eval_start >= std::chrono::milliseconds(2000);
-    const int error_count = CALCULATOR->endTemporaryStopMessages(nullptr, nullptr, MESSAGE_ERROR);
 
-    bool had_error = timed_out || error_count > 0;
-    while (CALCULATOR->message()) {
-        // Only errors are fatal; warnings and information are ignored.
-        if (CALCULATOR->message()->type() == MESSAGE_ERROR) had_error = true;
-        CALCULATOR->nextMessage();
-    }
-    CALCULATOR->clearMessages();
-
-    if (had_error) return {};
+    std::string res;
+    bool timed_out = false;
+    const bool ok = run_without_errors([&] {
+        // calculateAndPrint() stops the control it starts before returning
+        // ("if(msecs > 0) stopControl()" in Calculator-calculate.cc), which
+        // resets Calculator::aborted() -- so a timeout must be detected via
+        // the wall clock: the 2000 ms budget is shared by evaluation and
+        // printing, and reaching it means some phase was truncated.
+        const auto eval_start = std::chrono::steady_clock::now();
+        res = CALCULATOR->calculateAndPrint(expr, 2000, eo, po);
+        timed_out = std::chrono::steady_clock::now() - eval_start >= std::chrono::milliseconds(2000);
+    });
+    if (!ok || timed_out) return {};
 
     strip_control_chars(res);
-    return trim(res);
+    return qalcbot::trim_copy(res);
 }
 
 bool QalculateEngine::all_words_known(const std::string &expr) {
@@ -185,23 +191,21 @@ bool QalculateEngine::conversion_is_compatible(const std::string &expr) {
     // quantity / target, reduced to base units, is a plain number exactly
     // when the two sides are compatible: "10 km / mi" -> 6.21, but
     // "31 cm / TRY" -> "17.25 m/EUR".
-    EvaluationOptions eo = default_user_evaluation_options;
-    eo.parse_options.unknowns_enabled = false;
+    EvaluationOptions eo = base_evaluation_options();
     eo.auto_post_conversion = POST_CONVERSION_BASE;
-    eo.mixed_units_conversion = MIXED_UNITS_CONVERSION_NONE;
 
-    // Synchronous calculate() under startControl(): the timed overload runs
-    // on libqalculate's calculation thread, which then keeps the process
-    // from exiting.
-    CALCULATOR->beginTemporaryStopMessages();
-    CALCULATOR->startControl(2000);
-    const MathStructure ratio = CALCULATOR->calculate("(" + quantity + ")/(" + target + ")", eo);
-    const bool aborted = CALCULATOR->aborted();
-    CALCULATOR->stopControl();
-    const int errors = CALCULATOR->endTemporaryStopMessages(nullptr, nullptr, MESSAGE_ERROR);
-    CALCULATOR->clearMessages();
-
-    return !aborted && errors == 0 && !ratio.containsType(STRUCT_UNIT, false, true, true);
+    MathStructure ratio;
+    bool aborted = false;
+    const bool ok = run_without_errors([&] {
+        // Synchronous calculate() under startControl(): the timed overload
+        // runs on libqalculate's calculation thread, which then keeps the
+        // process from exiting.
+        CALCULATOR->startControl(2000);
+        ratio = CALCULATOR->calculate("(" + quantity + ")/(" + target + ")", eo);
+        aborted = CALCULATOR->aborted();
+        CALCULATOR->stopControl();
+    });
+    return ok && !aborted && !ratio.containsType(STRUCT_UNIT, false, true, true);
 }
 
 void QalculateEngine::refresh_exchange_rates() {

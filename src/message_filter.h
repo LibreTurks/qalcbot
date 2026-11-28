@@ -10,11 +10,11 @@
 
 #pragma once
 
-// Heuristic message filter: decides whether a cleaned Discord message
-// looks like something worth calculating. It is a port of the heuristic
-// used by the original Swift calcBot. Matching is performed on decoded
-// UTF-32 code points so that Unicode operators (multiplication and
-// division signs) and non-ASCII letters behave correctly.
+// Message filter: decides whether a cleaned Discord message asks for a
+// calculation, and rewrites chat spellings for libqalculate. Matching is
+// performed on decoded UTF-32 code points so that Unicode operators
+// (multiplication and division signs) and non-ASCII letters behave
+// correctly.
 
 #include <cstdint>
 #include <string>
@@ -85,7 +85,9 @@ std::string clean_message(const std::string &content);
 // Trims ASCII whitespace from both ends.
 std::string trim_copy(const std::string &s);
 
-// The heuristic itself: should this cleaned expression be calculated?
+// Does the message ask for something? An explicit conversion ("1 usd to
+// try"), an operation ("1+1") or a function call ("sqrt(2)"); clock
+// times, dates and chat idioms ("50/50", "3-0") are not.
 Verdict should_calculate(const std::string &cleaned);
 
 // Rewrites chat spellings into what libqalculate expects, before the word
@@ -104,10 +106,5 @@ bool split_conversion(const std::string &expr, std::string &quantity, std::strin
 // The exponent marker of scientific notation ("1e3", "2.5E-4") is not a
 // word. Each word is returned UTF-8 encoded.
 std::vector<std::string> extract_words(const std::string &expr);
-
-// Sanity checks on an evaluation result, applied after the engine ran:
-// rejects empty results, echoed input, decimal-shifted echoes and
-// number/gibberish mixtures that are not real expressions.
-bool result_is_sane(const std::string &cleaned_expression, const std::string &result);
 
 } // namespace qalcbot

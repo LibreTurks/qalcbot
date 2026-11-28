@@ -56,6 +56,28 @@ dpp::message build_result_message(dpp::snowflake channel_id,
     return msg;
 }
 
+// The automatic-reply pipeline for a cleaned message. Returns the result to
+// post, or an empty string when the bot should stay silent.
+std::string reply_for(const std::string &cleaned) {
+    // Does the message ask for a calculation or conversion at all?
+    if (qalcbot::should_calculate(cleaned) != qalcbot::Verdict::Calculate) return {};
+
+    // Chat spellings ("3 gb to mb", "100 usd to tl", "5 kg in lb") are
+    // rewritten into what libqalculate expects.
+    const std::string expr = qalcbot::normalize_expression(cleaned);
+
+    // Every word must be a real unit/variable/function name; otherwise
+    // libqalculate would split it into one-letter units ("icin" ->
+    // "i*c*i*n") and reply with nonsense.
+    if (!g_engine->all_words_known(expr)) return {};
+
+    // A conversion between different dimensions ("31 cm to ₺") would
+    // silently ignore the target and print the quantity.
+    if (!g_engine->conversion_is_compatible(expr)) return {};
+
+    return g_engine->evaluate(expr);
+}
+
 void run_eval(const std::string &expression) {
     g_engine = std::make_unique<QalculateEngine>(true);
     std::cout << g_engine->evaluate(expression) << std::endl;
@@ -83,6 +105,7 @@ void run_selftest() {
         {"5 kg in lb",              "pass", "any"},
         {"3 gb to mb",              "pass", "3000 MB"},
         {"2 hours + 30 min to min", "pass", "150 min"},
+        {"15 mm to cm",             "pass", "any"},     // not an "echo" of 15
         // No intent: bare numbers/quantities, signs, dates, times, idioms.
         {"2077",                    "skip", ""},
         {"180cm",                   "skip", ""},
@@ -91,12 +114,13 @@ void run_selftest() {
         {"29/10/2025",              "skip", ""},
         {"12:30",                   "skip", ""},
         {"50/50",                   "skip", ""},
+        {"5 to 10",                 "skip", ""},       // a range, not a conversion
         // Prose.
         {"hello world",             "skip", ""},
         {"100% test",               "skip", ""},
         {"1+1 that was easy",       "skip", ""},
         {"1 usd to try pahali",     "skip", ""},
-        {"30 kirven var +1 kivren eklendi kacti oldu", "skip", ""},
+        {"30 kirven var +1 kivren eklendi kacti oldu", "pass", ""}, // unknown words
         // Passes the filter, rejected later: unknown word, incompatible units.
         {"5 elma + 1",              "pass", ""},
         {"31 cm to ₺",              "pass", ""},
@@ -108,14 +132,8 @@ void run_selftest() {
         const bool filter_pass =
             qalcbot::should_calculate(qalcbot::trim_copy(input)) == qalcbot::Verdict::Calculate;
 
-        // Full pipeline: only a filter pass even reaches evaluation, and a
-        // result that fails the sanity checks is never sent to the channel.
-        std::string result;
-        const std::string expr = qalcbot::normalize_expression(input);
-        if (filter_pass && g_engine->all_words_known(expr) && g_engine->conversion_is_compatible(expr)) {
-            result = g_engine->evaluate(expr);
-            if (!result.empty() && !qalcbot::result_is_sane(input, result)) result.clear();
-        }
+        // The same pipeline as the message handler.
+        const std::string result = reply_for(input);
 
         std::cout << input << " | filter=" << (filter_pass ? "pass" : "skip")
                   << " | result=" << result << std::endl;
@@ -230,28 +248,10 @@ int run_bot(const char *token) {
         // d. Nothing left to calculate.
         if (cleaned.empty()) return;
 
-        // e. Heuristic filter.
-        if (qalcbot::should_calculate(cleaned) != qalcbot::Verdict::Calculate) return;
-
-        // Chat spellings ("3 gb to mb", "100 usd to tl", "5 kg in lb") are
-        // rewritten into what libqalculate expects.
-        const std::string expr = qalcbot::normalize_expression(cleaned);
-
-        // Every word must be a real unit/variable/function name; otherwise
-        // libqalculate would split it into one-letter units ("icin" ->
-        // "i*c*i*n") and reply with nonsense.
-        if (!g_engine->all_words_known(expr)) return;
-
-        // A conversion between different dimensions ("31 cm to ₺") would
-        // silently ignore the target and print the quantity.
-        if (!g_engine->conversion_is_compatible(expr)) return;
-
-        // f. Evaluate, sanity-check, and reply with the original text.
-        std::string result = g_engine->evaluate(expr);
-        if (result.empty() || !qalcbot::result_is_sane(cleaned, result)) {
-            // g. Failure is silent.
-            return;
-        }
+        // e. Filter, evaluate, and reply with the original text. Failure is
+        // silent.
+        const std::string result = reply_for(cleaned);
+        if (result.empty()) return;
         bot.message_create(build_result_message(event.msg.channel_id, event.msg.content,
                                                result, event.msg.author.id));
     });
