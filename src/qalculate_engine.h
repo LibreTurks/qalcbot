@@ -42,6 +42,11 @@ public:
     // "0.6iz h*in" and "5 elma" to "13.59 a*lm".
     bool all_words_known(const std::string &expr);
 
+    // For "<quantity> to <target>": true when both sides have the same
+    // dimension. libqalculate silently ignores an incompatible target, so
+    // "31 cm to ₺" would print "310 mm". Non-conversions return true.
+    bool conversion_is_compatible(const std::string &expr);
+
     // Mirrors the qalc CLI: re-download exchange rates when they are
     // older than a week.
     void refresh_exchange_rates();

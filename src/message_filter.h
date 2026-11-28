@@ -10,11 +10,11 @@
 
 #pragma once
 
-// Heuristic message filter: decides whether a cleaned Discord message
-// looks like something worth calculating. It is a port of the heuristic
-// used by the original Swift calcBot. Matching is performed on decoded
-// UTF-32 code points so that Unicode operators (multiplication and
-// division signs) and non-ASCII letters behave correctly.
+// Message filter: decides whether a cleaned Discord message asks for a
+// calculation, and rewrites chat spellings for libqalculate. Matching is
+// performed on decoded UTF-32 code points so that Unicode operators
+// (multiplication and division signs) and non-ASCII letters behave
+// correctly.
 
 #include <cstdint>
 #include <string>
@@ -85,23 +85,26 @@ std::string clean_message(const std::string &content);
 // Trims ASCII whitespace from both ends.
 std::string trim_copy(const std::string &s);
 
-// The heuristic itself: should this cleaned expression be calculated?
+// Does the message ask for something? An explicit conversion ("1 usd to
+// try"), an operation ("1+1") or a function call ("sqrt(2)"); clock
+// times, dates and chat idioms ("50/50", "3-0") are not.
 Verdict should_calculate(const std::string &cleaned);
 
-// The filter accepts "5 kg in lb" as a conversion, but libqalculate reads
-// that "in" as inches ("2.27 in*kg^2"). Rewrites the separator to "to";
-// any other input is returned unchanged.
-std::string normalize_conversion(const std::string &cleaned);
+// Rewrites chat spellings into what libqalculate expects, before the word
+// check and evaluation:
+// - lowercase data sizes "kb/mb/gb/tb/pb" -> "kB/MB/GB/TB/PB" (libqalculate
+//   reads "mb" as millibarn and "gb" as gram*barn), "tl"/"TL" -> "TRY";
+// - "5 kg in lb" -> "5 kg to lb" (libqalculate reads that "in" as inches).
+std::string normalize_expression(const std::string &cleaned);
+
+// Splits "<quantity> to <target>" into its two sides. Returns false when
+// the expression is not a conversion.
+bool split_conversion(const std::string &expr, std::string &quantity, std::string &target);
 
 // Extracts the identifiers ("words") of an expression: a letter followed by
 // letters, digits or underscores, e.g. "km", "sqrt", "log10", "icin".
 // The exponent marker of scientific notation ("1e3", "2.5E-4") is not a
 // word. Each word is returned UTF-8 encoded.
 std::vector<std::string> extract_words(const std::string &expr);
-
-// Sanity checks on an evaluation result, applied after the engine ran:
-// rejects empty results, echoed input, decimal-shifted echoes and
-// number/gibberish mixtures that are not real expressions.
-bool result_is_sane(const std::string &cleaned_expression, const std::string &result);
 
 } // namespace qalcbot

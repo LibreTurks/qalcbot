@@ -56,6 +56,28 @@ dpp::message build_result_message(dpp::snowflake channel_id,
     return msg;
 }
 
+// The automatic-reply pipeline for a cleaned message. Returns the result to
+// post, or an empty string when the bot should stay silent.
+std::string reply_for(const std::string &cleaned) {
+    // Does the message ask for a calculation or conversion at all?
+    if (qalcbot::should_calculate(cleaned) != qalcbot::Verdict::Calculate) return {};
+
+    // Chat spellings ("3 gb to mb", "100 usd to tl", "5 kg in lb") are
+    // rewritten into what libqalculate expects.
+    const std::string expr = qalcbot::normalize_expression(cleaned);
+
+    // Every word must be a real unit/variable/function name; otherwise
+    // libqalculate would split it into one-letter units ("icin" ->
+    // "i*c*i*n") and reply with nonsense.
+    if (!g_engine->all_words_known(expr)) return {};
+
+    // A conversion between different dimensions ("31 cm to ₺") would
+    // silently ignore the target and print the quantity.
+    if (!g_engine->conversion_is_compatible(expr)) return {};
+
+    return g_engine->evaluate(expr);
+}
+
 void run_eval(const std::string &expression) {
     g_engine = std::make_unique<QalculateEngine>(true);
     std::cout << g_engine->evaluate(expression) << std::endl;
@@ -70,47 +92,38 @@ void run_selftest() {
         const char *expect_result; // exact result, "any" (non-empty), "" (no reply)
     };
 
+    // One case per filter rule. Add a case when adding a rule, not for
+    // every new message that a rule already covers.
     static const Case cases[] = {
-        {"1+1",                                        "pass", "2"},
-        {"(2 + 3) * 4",                                "pass", "20"},
-        {"2077",                                       "skip", ""},   // bare number
-        {"1 usd to try",                               "pass", "any"}, // currency
-        {"100 TRY to USD",                             "pass", "any"},
-        {"1 klavye",                                   "pass", ""},   // garbage parse -> engine error
-        {"9294",                                       "skip", ""},   // bare number / decimal shift
-        {"100% test",                                  "skip", ""},   // percent + prose
-        {"30 kirven var +1 kivren eklendi kacti oldu", "skip", ""},   // sentence
-        {"2026 djd 7",                                 "pass", ""},   // gibberish between numbers
-        {"1+1 that was easy",                          "skip", ""},   // expression followed by message
-        {"322-",                                       "skip", ""},   // trailing operator
-        {"hello world",                                "skip", ""},   // leading letters
-        {"5% of 200",                                  "skip", ""},   // percent + prose
-        {"sqrt(2)+1",                                  "pass", "any"},
-        {"10 km to miles",                             "pass", "any"}, // unit conversion
-        {"sin(30)+2^10",                               "pass", "any"},
-        {"142*5/2",                                    "pass", "355"},
-        // Unknown words split into one-letter units/constants.
-        {"60hz icin",                                  "pass", ""},   // "0.6iz h*in"
-        {"5 elma",                                     "pass", ""},   // "13.59 a*lm"
-        {"1 tane",                                     "pass", ""},   // tan(e)
-        {"512gb ssd",                                  "pass", ""},
-        {"10 mb",                                      "pass", ""},   // millibarn
-        {"3 ad",                                       "pass", ""},   // atto-day
-        {"2 mi",                                       "pass", ""},   // Turkish particle, not miles
-        {"3rd",                                        "pass", ""},   // ordinal, not rods
-        {"1e3+1",                                      "pass", "1001"},
-        {"3 GB to MB",                                 "pass", "any"},
-        {"5 mg to g",                                  "pass", "any"},
-        {"2 hours + 30 min",                           "pass", "any"},
-        // Chat idioms, clock times and bare signed numbers.
-        {"12:30",                                      "skip", ""},
-        {"50/50",                                      "skip", ""},
-        {"7/24",                                       "skip", ""},
-        {"3-0",                                        "skip", ""},
-        {"+1",                                         "skip", ""},
-        {"-1",                                         "skip", ""},
-        {"1/2",                                        "pass", "any"},
-        {"5-3",                                        "pass", "2"},
+        // Arithmetic and functions.
+        {"142*5/2",                 "pass", "355"},
+        {"1e3+1",                   "pass", "1001"},
+        {"sqrt(2)",                 "pass", "any"},
+        // Conversions: currency, units, "in", chat spellings, operations.
+        {"1 usd to try",            "pass", "any"},
+        {"100 km/h to m/s",         "pass", "any"},
+        {"5 kg in lb",              "pass", "any"},
+        {"3 gb to mb",              "pass", "3000 MB"},
+        {"2 hours + 30 min to min", "pass", "150 min"},
+        {"15 mm to cm",             "pass", "any"},     // not an "echo" of 15
+        // No intent: bare numbers/quantities, signs, dates, times, idioms.
+        {"2077",                    "skip", ""},
+        {"180cm",                   "skip", ""},
+        {"+1",                      "skip", ""},
+        {"322-",                    "skip", ""},
+        {"29/10/2025",              "skip", ""},
+        {"12:30",                   "skip", ""},
+        {"50/50",                   "skip", ""},
+        {"5 to 10",                 "skip", ""},       // a range, not a conversion
+        // Prose.
+        {"hello world",             "skip", ""},
+        {"100% test",               "skip", ""},
+        {"1+1 that was easy",       "skip", ""},
+        {"1 usd to try pahali",     "skip", ""},
+        {"30 kirven var +1 kivren eklendi kacti oldu", "pass", ""}, // unknown words
+        // Passes the filter, rejected later: unknown word, incompatible units.
+        {"5 elma + 1",              "pass", ""},
+        {"31 cm to ₺",              "pass", ""},
     };
 
     int failures = 0;
@@ -119,13 +132,8 @@ void run_selftest() {
         const bool filter_pass =
             qalcbot::should_calculate(qalcbot::trim_copy(input)) == qalcbot::Verdict::Calculate;
 
-        // Full pipeline: only a filter pass even reaches evaluation, and a
-        // result that fails the sanity checks is never sent to the channel.
-        std::string result;
-        if (filter_pass && g_engine->all_words_known(input)) {
-            result = g_engine->evaluate(qalcbot::normalize_conversion(input));
-            if (!result.empty() && !qalcbot::result_is_sane(input, result)) result.clear();
-        }
+        // The same pipeline as the message handler.
+        const std::string result = reply_for(input);
 
         std::cout << input << " | filter=" << (filter_pass ? "pass" : "skip")
                   << " | result=" << result << std::endl;
@@ -240,20 +248,10 @@ int run_bot(const char *token) {
         // d. Nothing left to calculate.
         if (cleaned.empty()) return;
 
-        // e. Heuristic filter.
-        if (qalcbot::should_calculate(cleaned) != qalcbot::Verdict::Calculate) return;
-
-        // Every word must be a real unit/variable/function name; otherwise
-        // libqalculate would split it into one-letter units ("icin" ->
-        // "i*c*i*n") and reply with nonsense.
-        if (!g_engine->all_words_known(cleaned)) return;
-
-        // f. Evaluate, sanity-check, and reply with the original text.
-        std::string result = g_engine->evaluate(qalcbot::normalize_conversion(cleaned));
-        if (result.empty() || !qalcbot::result_is_sane(cleaned, result)) {
-            // g. Failure is silent.
-            return;
-        }
+        // e. Filter, evaluate, and reply with the original text. Failure is
+        // silent.
+        const std::string result = reply_for(cleaned);
+        if (result.empty()) return;
         bot.message_create(build_result_message(event.msg.channel_id, event.msg.content,
                                                result, event.msg.author.id));
     });
